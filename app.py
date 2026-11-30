@@ -12,17 +12,14 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-import whisper
 import edge_tts
 import replicate
 
-# مجلد المخطوطات والبيانات داخل المستودع
 DATA_DIR = "manuscripts"
 MEDIA_DIR = "generated_media"
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(MEDIA_DIR, exist_ok=True)
 
-# قراءة المفاتيح من Environment Variables / Secrets في Hugging Face
 REPLICATE_TOKEN = os.environ.get("REPLICATE_API_TOKEN", "")
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
 
@@ -33,11 +30,6 @@ if REPLICATE_TOKEN:
 model_st = SentenceTransformer("all-MiniLM-L6-v2")
 chat_history = []
 
-# تحميل نموذج Whisper
-print("Loading Whisper model...")
-whisper_model = whisper.load_model("base")
-
-# البحث عن صورة سليمان المهري داخل مجلد manuscripts
 def find_portrait_image() -> str | None:
     for name in ["sulaiman_portrait.jpg", "sulaiman_portrait.jpeg", "sulaiman_portrait.png"]:
         p = os.path.join(DATA_DIR, name)
@@ -46,12 +38,7 @@ def find_portrait_image() -> str | None:
     return None
 
 LOCAL_IMAGE_PATH = find_portrait_image()
-if LOCAL_IMAGE_PATH:
-    print(f"✅ تم العثور على صورة الشخصية: {LOCAL_IMAGE_PATH}")
-else:
-    print("⚠️ تحذير: ضعي صورة الشخصية داخل مجلد manuscripts باسم sulaiman_portrait.jpg")
 
-# قراءة البيانات وقواعد المهرية من مجلد manuscripts
 def load_data_from_folder(folder_path: str = DATA_DIR):
     pdf_context = ""
     mahri_dictionary = ""
@@ -103,11 +90,9 @@ client = OpenAI(
 )
 
 def clean_text_for_tts(text: str) -> str:
-    # إزالة وسوم الصوت مثل [AUDIO: A] قبل النطق
     cleaned = re.sub(r"\[AUDIO:[^\]]*\]", "", text, flags=re.IGNORECASE)
     return cleaned.strip()
 
-# دالة RAG + DeepSeek
 def sulaiman_talk(user_query: str, top_k: int = 7) -> str:
     if not data_chunks or index is None:
         return "ودك لا ذومه ورود هني لا"
@@ -170,7 +155,6 @@ Now, answer the user query in Mahri:
     chat_history.append({"user": user_query, "assistant": reply})
     return reply
 
-# توليد الصوت عبر edge_tts
 async def _save_tts_async(spoken_text: str, output_audio_path: str):
     voice_name = "ar-SA-HamedNeural"
     communicate = edge_tts.Communicate(spoken_text, voice_name)
@@ -187,7 +171,6 @@ def text_to_speech(text_response: str, output_audio_path: str = os.path.join(MED
             loop = None
 
         if loop and loop.is_running():
-            # تشغيل في خيط منفصل إذا كان هناك loop نشط
             import concurrent.futures
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 pool.submit(lambda: asyncio.run(_save_tts_async(spoken, output_audio_path))).result()
@@ -217,24 +200,42 @@ def upload_to_catbox(file_path: str) -> str | None:
         print(f"⚠️ فشل رفع {file_path} إلى Catbox: {e}")
     return None
 
-# توليد فيديو تحريك الشفاه بالصوت عبر Replicate (SadTalker)
+def transcribe_with_replicate(audio_file_path: str) -> str:
+    if not REPLICATE_TOKEN:
+        return ""
+    audio_url = upload_to_catbox(audio_file_path)
+    if not audio_url:
+        return ""
+    try:
+        output = replicate.run(
+            "vaibhavs10/incredibly-fast-whisper:3ab86df6c8f54c11309d4d1f930ac292bad43ace52d10c80d87eb258b3c9f79c",
+            input={
+                "audio": audio_url,
+                "language": "ar",
+                "task": "transcribe"
+            }
+        )
+        if isinstance(output, dict):
+            return (output.get("text") or "").strip()
+        return str(output or "").strip()
+    except Exception as e:
+        print(f"❌ خطأ في تفريغ الصوت عبر Replicate: {e}")
+        return ""
+
 def generate_talking_portrait_video(audio_path: str | None) -> str | None:
     if not audio_path or not os.path.exists(audio_path):
         return None
     if not LOCAL_IMAGE_PATH or not os.path.exists(LOCAL_IMAGE_PATH):
         return None
     if not REPLICATE_TOKEN:
-        print("⚠️ REPLICATE_API_TOKEN غير مضبوط.")
         return None
 
     try:
         image_url = upload_to_catbox(LOCAL_IMAGE_PATH)
         audio_url = upload_to_catbox(audio_path)
-
         if not image_url or not audio_url:
             return None
 
-        # نموذج يدعم صورة + صوت (SadTalker)
         output = replicate.run(
             "cjwbw/sadtalker:a519cebd7c2b2de64488e7238a989b497ea1341418625836062c525be8675276",
             input={
@@ -245,23 +246,15 @@ def generate_talking_portrait_video(audio_path: str | None) -> str | None:
             }
         )
 
-        # استخراج رابط الفيديو سواء كان نصاً أو كائن FileOutput أو قائمة
-        if isinstance(output, list) and len(output) > 0:
-            item = output[0]
-        else:
-            item = output
-
+        item = output[0] if isinstance(output, list) and len(output) > 0 else output
         video_url = getattr(item, "url", None) or str(item)
         if video_url and video_url.startswith("http"):
-            print(f"🚀 تم توليد فيديو الشخصية بنجاح: {video_url}")
             return video_url
-
     except Exception as e:
         print(f"❌ خطأ أثناء توليد الفيديو عبر Replicate: {e}")
 
     return None
 
-# بناء واجهة FastAPI
 app = FastAPI(title="Living Mahri Memory API")
 
 app.add_middleware(
@@ -271,16 +264,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# إتاحة مجلد الملفات الصوتية المولّدة كرابط مباشر للتطبيق
 app.mount("/media", StaticFiles(directory=MEDIA_DIR), name="media")
 
 class QueryRequest(BaseModel):
     query: str
 
-def build_response_payload(user_query: str, base_url: str) -> dict:
+def get_public_base_url() -> str:
+    render_url = os.environ.get("RENDER_EXTERNAL_URL")
+    if render_url:
+        return render_url.rstrip("/")
+    return "http://localhost:8000"
+
+def build_response_payload(user_query: str) -> dict:
     text_res = sulaiman_talk(user_query)
     audio_file = text_to_speech(text_res)
-    audio_url = f"{base_url.rstrip('/')}/media/{os.path.basename(audio_file)}" if audio_file else None
+    base_url = get_public_base_url()
+    audio_url = f"{base_url}/media/{os.path.basename(audio_file)}" if audio_file else None
     video_url = generate_talking_portrait_video(audio_file)
 
     return {
@@ -301,10 +300,7 @@ def root():
 def chat_endpoint(request: QueryRequest):
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="السؤال فارغ.")
-    # رابط الـ Space العام من متغيرات Hugging Face إن وُجد
-    space_host = os.environ.get("SPACE_HOST")
-    base_url = f"https://{space_host}" if space_host else "http://localhost:7860"
-    return build_response_payload(request.query, base_url)
+    return build_response_payload(request.query)
 
 @app.post("/chat-audio")
 async def chat_audio_endpoint(file: UploadFile = File(...)):
@@ -313,15 +309,11 @@ async def chat_audio_endpoint(file: UploadFile = File(...)):
         with open(temp_audio_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        result = whisper_model.transcribe(temp_audio_path, language="ar")
-        user_spoken_text = (result.get("text") or "").strip()
-
+        user_spoken_text = transcribe_with_replicate(temp_audio_path)
         if not user_spoken_text:
             return {"text": "لم أتمكن من التقاط الصوت بوضوح، أعد المحاولة.", "audio_url": None, "video_url": None}
 
-        space_host = os.environ.get("SPACE_HOST")
-        base_url = f"https://{space_host}" if space_host else "http://localhost:7860"
-        return build_response_payload(user_spoken_text, base_url)
+        return build_response_payload(user_spoken_text)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"خطأ في معالجة الصوت: {str(e)}")
     finally:
@@ -330,8 +322,3 @@ async def chat_audio_endpoint(file: UploadFile = File(...)):
                 os.remove(temp_audio_path)
             except Exception:
                 pass
-
-if __name__ == "__main__":
-    import uvicorn
-    port = int(os.environ.get("PORT", 7860))
-    uvicorn.run("app:app", host="0.0.0.0", port=port)
