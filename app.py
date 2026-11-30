@@ -2,8 +2,8 @@ import os
 import re
 import asyncio
 import shutil
+import concurrent.futures
 import requests
-import numpy as np
 import PyPDF2
 from openai import OpenAI
 from fastapi import FastAPI, UploadFile, File, HTTPException
@@ -26,6 +26,7 @@ if REPLICATE_TOKEN:
 
 chat_history = []
 
+
 def find_portrait_image() -> str | None:
     for name in ["sulaiman_portrait.jpg", "sulaiman_portrait.jpeg", "sulaiman_portrait.png"]:
         p = os.path.join(DATA_DIR, name)
@@ -33,20 +34,26 @@ def find_portrait_image() -> str | None:
             return p
     return None
 
+
 LOCAL_IMAGE_PATH = find_portrait_image()
+
 
 def load_data_from_folder(folder_path: str = DATA_DIR):
     pdf_context = ""
     mahri_dictionary = ""
     if not os.path.exists(folder_path):
         return "", ""
-    for filename in os.listdir(folder_path):
+
+    for filename in sorted(os.listdir(folder_path)):
         file_path = os.path.join(folder_path, filename)
         if not os.path.isfile(file_path):
             continue
         if filename.endswith(".txt"):
-            with open(file_path, "r", encoding="utf-8") as f:
-                mahri_dictionary += f.read() + "\n"
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    mahri_dictionary += f.read() + "\n"
+            except Exception as e:
+                print(f"⚠️ تعذر قراءة {filename}: {e}")
         elif filename.endswith(".pdf"):
             try:
                 with open(file_path, "rb") as pdf_file:
@@ -57,11 +64,17 @@ def load_data_from_folder(folder_path: str = DATA_DIR):
                             pdf_context += extracted + "\n"
             except Exception as e:
                 print(f"⚠️ تعذر قراءة {filename}: {e}")
+
+    # تقليل حجم النصوص في الذاكرة لتجنب تجاوز 512MB في الخطة المجانية
+    pdf_context = pdf_context[:30000]
+    mahri_dictionary = mahri_dictionary[:15000]
     return pdf_context, mahri_dictionary
+
 
 pdf_content, mahri_rules_lang = load_data_from_folder(DATA_DIR)
 
-def chunk_text(text: str, chunk_size: int = 400, overlap: int = 100):
+
+def chunk_text(text: str, chunk_size: int = 350, overlap: int = 70):
     words = text.split()
     if not words:
         return []
@@ -71,16 +84,19 @@ def chunk_text(text: str, chunk_size: int = 400, overlap: int = 100):
         chunks.append(" ".join(words[i:i + chunk_size]))
     return chunks
 
-data_chunks = chunk_text(pdf_content, chunk_size=400, overlap=100)
+
+data_chunks = chunk_text(pdf_content, chunk_size=350, overlap=70)
 
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url="https://api.deepseek.com"
 )
 
+
 def clean_text_for_tts(text: str) -> str:
     cleaned = re.sub(r"\[AUDIO:[^\]]*\]", "", text, flags=re.IGNORECASE)
     return cleaned.strip()
+
 
 def sulaiman_talk(user_query: str, top_k: int = 5) -> str:
     if not data_chunks:
@@ -145,12 +161,16 @@ Now, answer the user query in Mahri:
     )
     reply = chat_completion.choices[0].message.content or "ودك لا ذومه ورود هني لا"
     chat_history.append({"user": user_query, "assistant": reply})
+    if len(chat_history) > 10:
+        del chat_history[:-10]
     return reply
+
 
 async def _save_tts_async(spoken_text: str, output_audio_path: str):
     voice_name = "ar-SA-HamedNeural"
     communicate = edge_tts.Communicate(spoken_text, voice_name)
     await communicate.save(output_audio_path)
+
 
 def text_to_speech(text_response: str, output_audio_path: str = os.path.join(MEDIA_DIR, "response_audio.mp3")) -> str | None:
     spoken = clean_text_for_tts(text_response)
@@ -163,7 +183,6 @@ def text_to_speech(text_response: str, output_audio_path: str = os.path.join(MED
             loop = None
 
         if loop and loop.is_running():
-            import concurrent.futures
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 pool.submit(lambda: asyncio.run(_save_tts_async(spoken, output_audio_path))).result()
         else:
@@ -174,6 +193,7 @@ def text_to_speech(text_response: str, output_audio_path: str = os.path.join(MED
     except Exception as e:
         print(f"❌ خطأ في توليد الصوت edge_tts: {e}")
     return None
+
 
 def upload_to_catbox(file_path: str) -> str | None:
     if not file_path or not os.path.exists(file_path):
@@ -191,6 +211,7 @@ def upload_to_catbox(file_path: str) -> str | None:
     except Exception as e:
         print(f"⚠️ فشل رفع {file_path} إلى Catbox: {e}")
     return None
+
 
 def transcribe_with_replicate(audio_file_path: str) -> str:
     if not REPLICATE_TOKEN:
@@ -213,6 +234,7 @@ def transcribe_with_replicate(audio_file_path: str) -> str:
     except Exception as e:
         print(f"❌ خطأ في تفريغ الصوت عبر Replicate: {e}")
         return ""
+
 
 def generate_talking_portrait_video(audio_path: str | None) -> str | None:
     if not audio_path or not os.path.exists(audio_path):
@@ -247,6 +269,7 @@ def generate_talking_portrait_video(audio_path: str | None) -> str | None:
 
     return None
 
+
 app = FastAPI(title="Living Mahri Memory API")
 
 app.add_middleware(
@@ -258,14 +281,17 @@ app.add_middleware(
 
 app.mount("/media", StaticFiles(directory=MEDIA_DIR), name="media")
 
+
 class QueryRequest(BaseModel):
     query: str
+
 
 def get_public_base_url() -> str:
     render_url = os.environ.get("RENDER_EXTERNAL_URL")
     if render_url:
         return render_url.rstrip("/")
     return "http://localhost:8000"
+
 
 def build_response_payload(user_query: str) -> dict:
     text_res = sulaiman_talk(user_query)
@@ -276,3 +302,44 @@ def build_response_payload(user_query: str) -> dict:
 
     return {
         "text": text_res,
+        "audio_url": audio_url,
+        "video_url": video_url
+    }
+
+
+@app.get("/")
+def root():
+    return {
+        "status": "ok",
+        "manuscripts_loaded": len(data_chunks) > 0,
+        "portrait_found": LOCAL_IMAGE_PATH is not None
+    }
+
+
+@app.post("/chat")
+def chat_endpoint(request: QueryRequest):
+    if not request.query.strip():
+        raise HTTPException(status_code=400, detail="السؤال فارغ.")
+    return build_response_payload(request.query)
+
+
+@app.post("/chat-audio")
+async def chat_audio_endpoint(file: UploadFile = File(...)):
+    temp_audio_path = os.path.join(MEDIA_DIR, f"temp_{file.filename}")
+    try:
+        with open(temp_audio_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        user_spoken_text = transcribe_with_replicate(temp_audio_path)
+        if not user_spoken_text:
+            return {"text": "لم أتمكن من التقاط الصوت بوضوح، أعد المحاولة.", "audio_url": None, "video_url": None}
+
+        return build_response_payload(user_spoken_text)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"خطأ في معالجة الصوت: {str(e)}")
+    finally:
+        if os.path.exists(temp_audio_path):
+            try:
+                os.remove(temp_audio_path)
+            except Exception:
+                pass
