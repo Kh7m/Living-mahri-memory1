@@ -6,7 +6,6 @@ requests
 faiss-cpu
 numpy
 PyPDF2
-sentence-transformers
 openai
 edge-tts
 replicate
