@@ -3,10 +3,8 @@ import re
 import asyncio
 import shutil
 import requests
-import faiss
 import numpy as np
 import PyPDF2
-from sentence_transformers import SentenceTransformer
 from openai import OpenAI
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,8 +24,6 @@ DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
 if REPLICATE_TOKEN:
     os.environ["REPLICATE_API_TOKEN"] = REPLICATE_TOKEN
 
-# تهيئة نموذج Embeddings والذاكرة
-model_st = SentenceTransformer("all-MiniLM-L6-v2")
 chat_history = []
 
 def find_portrait_image() -> str | None:
@@ -77,13 +73,6 @@ def chunk_text(text: str, chunk_size: int = 400, overlap: int = 100):
 
 data_chunks = chunk_text(pdf_content, chunk_size=400, overlap=100)
 
-if data_chunks:
-    data_embeddings = model_st.encode(data_chunks)
-    index = faiss.IndexFlatL2(int(data_embeddings.shape[1]))
-    index.add(np.array(data_embeddings, dtype=np.float32))
-else:
-    index = None
-
 client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url="https://api.deepseek.com"
@@ -93,16 +82,19 @@ def clean_text_for_tts(text: str) -> str:
     cleaned = re.sub(r"\[AUDIO:[^\]]*\]", "", text, flags=re.IGNORECASE)
     return cleaned.strip()
 
-def sulaiman_talk(user_query: str, top_k: int = 7) -> str:
-    if not data_chunks or index is None:
+def sulaiman_talk(user_query: str, top_k: int = 5) -> str:
+    if not data_chunks:
         return "ودك لا ذومه ورود هني لا"
 
-    query_embedding = model_st.encode([user_query])
-    distances, indices = index.search(np.array(query_embedding, dtype=np.float32), top_k)
-    valid_indices = [i for i in indices.tolist()[0] if 0 <= i < len(data_chunks)]
+    query_words = [w.strip() for w in user_query.split() if len(w.strip()) > 1]
+    scored_chunks = []
+    for chunk in data_chunks:
+        score = sum(chunk.count(w) for w in query_words)
+        scored_chunks.append((score, chunk))
 
-    context_segments = [data_chunks[i] for i in valid_indices]
-    combined_context = "\n\n[وثيقة تاريخية]: ".join(context_segments)
+    scored_chunks.sort(key=lambda x: x[0], reverse=True)
+    top_chunks = [c for s, c in scored_chunks[:top_k] if s > 0] or data_chunks[:top_k]
+    combined_context = "\n\n[وثيقة تاريخية]: ".join(top_chunks)
 
     system_prompt = f"""
 ## Identity and Personality:
@@ -129,10 +121,10 @@ Suleiman (Mehri only): هوه احلول بجزيرت ذا سقطرى.
 - If you cannot find the information in the files, use the dictionary and conversation examples to formulate a logical response in Mehri, or say respectfully: "ودك لا ذومه ورود هني لا"
 
 ### Dictionary and Files Attached:
-{mahri_rules_lang}
+{mahri_rules_lang[:4000]}
 
 ### Context extracted from your books (information):
-{combined_context}
+{combined_context[:6000]}
 
 ### Chat history (memory):
 {chat_history[-5:]}
@@ -284,41 +276,3 @@ def build_response_payload(user_query: str) -> dict:
 
     return {
         "text": text_res,
-        "audio_url": audio_url,
-        "video_url": video_url
-    }
-
-@app.get("/")
-def root():
-    return {
-        "status": "ok",
-        "manuscripts_loaded": len(data_chunks) > 0,
-        "portrait_found": LOCAL_IMAGE_PATH is not None
-    }
-
-@app.post("/chat")
-def chat_endpoint(request: QueryRequest):
-    if not request.query.strip():
-        raise HTTPException(status_code=400, detail="السؤال فارغ.")
-    return build_response_payload(request.query)
-
-@app.post("/chat-audio")
-async def chat_audio_endpoint(file: UploadFile = File(...)):
-    temp_audio_path = os.path.join(MEDIA_DIR, f"temp_{file.filename}")
-    try:
-        with open(temp_audio_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        user_spoken_text = transcribe_with_replicate(temp_audio_path)
-        if not user_spoken_text:
-            return {"text": "لم أتمكن من التقاط الصوت بوضوح، أعد المحاولة.", "audio_url": None, "video_url": None}
-
-        return build_response_payload(user_spoken_text)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"خطأ في معالجة الصوت: {str(e)}")
-    finally:
-        if os.path.exists(temp_audio_path):
-            try:
-                os.remove(temp_audio_path)
-            except Exception:
-                pass
