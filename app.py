@@ -208,6 +208,7 @@ def upload_to_catbox(file_path: str) -> str | None:
             )
         if res.status_code == 200 and res.text.strip().startswith("http"):
             return res.text.strip()
+        print(f"⚠️ رد غير متوقع من Catbox ({res.status_code}): {res.text[:150]}")
     except Exception as e:
         print(f"⚠️ فشل رفع {file_path} إلى Catbox: {e}")
     return None
@@ -215,22 +216,26 @@ def upload_to_catbox(file_path: str) -> str | None:
 
 def transcribe_with_replicate(audio_file_path: str) -> str:
     if not REPLICATE_TOKEN:
+        print("❌ REPLICATE_API_TOKEN غير مضبوط على Render")
         return ""
     audio_url = upload_to_catbox(audio_file_path)
     if not audio_url:
+        print("❌ فشل رفع الملف الصوتي إلى Catbox")
         return ""
     try:
         output = replicate.run(
             "vaibhavs10/incredibly-fast-whisper:3ab86df6c8f54c11309d4d1f930ac292bad43ace52d10c80d87eb258b3c9f79c",
             input={
                 "audio": audio_url,
-                "language": "ar",
                 "task": "transcribe"
             }
         )
         if isinstance(output, dict):
-            return (output.get("text") or "").strip()
-        return str(output or "").strip()
+            text = (output.get("text") or "").strip()
+        else:
+            text = str(output or "").strip()
+        print(f"🎤 نص التفريغ الصوتي: {text}")
+        return text
     except Exception as e:
         print(f"❌ خطأ في تفريغ الصوت عبر Replicate: {e}")
         return ""
@@ -325,10 +330,16 @@ def chat_endpoint(request: QueryRequest):
 
 @app.post("/chat-audio")
 async def chat_audio_endpoint(file: UploadFile = File(...)):
-    temp_audio_path = os.path.join(MEDIA_DIR, f"temp_{file.filename}")
+    safe_name = os.path.basename(file.filename or "audio.m4a")
+    temp_audio_path = os.path.join(MEDIA_DIR, f"temp_{safe_name}")
     try:
         with open(temp_audio_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
+
+        file_size = os.path.getsize(temp_audio_path) if os.path.exists(temp_audio_path) else 0
+        print(f"📥 استلام ملف صوتي: {safe_name} | الحجم: {file_size} بايت")
+        if file_size == 0:
+            return {"text": "لم أتمكن من التقاط الصوت بوضوح، أعد المحاولة.", "audio_url": None, "video_url": None}
 
         user_spoken_text = transcribe_with_replicate(temp_audio_path)
         if not user_spoken_text:
@@ -336,6 +347,7 @@ async def chat_audio_endpoint(file: UploadFile = File(...)):
 
         return build_response_payload(user_spoken_text)
     except Exception as e:
+        print(f"❌ خطأ في chat-audio: {e}")
         raise HTTPException(status_code=500, detail=f"خطأ في معالجة الصوت: {str(e)}")
     finally:
         if os.path.exists(temp_audio_path):
